@@ -1,6 +1,5 @@
-import { Prisma, TaskStatus, ReviewItemStatus, FileKind } from "@prisma/client";
-import { prisma } from "../lib/prisma.js";
-import { deleteStoredFilePath, saveUploadedFile, normalizeFileName } from "../lib/file-storage.js";
+import { deleteStoredFilePath, saveUploadedFile, type StoredFile } from "../lib/file-storage.js";
+import { config } from "../lib/config.js";
 import { appendTaskProgress, initializeTaskProgress } from "../lib/task-progress.js";
 import {
   resolveAgentSession,
@@ -9,10 +8,38 @@ import {
   CherryStudioError,
   type AgentSelector,
   type CherryAgentSession,
-  type CherryParseResult,
+  type SettlementExtractionResult,
 } from "../lib/cherrystudio.js";
-import { config } from "../lib/config.js";
 import { cleanupTaskWorkDir, prepareTaskWorkDir } from "../lib/runtime-storage.js";
+import { LarkKnowledgeError, loadKnowledgeInstructions } from "../lib/lark-knowledge.js";
+import {
+  buildExcelSettlementExtraction,
+  chooseExcelSettlementCandidate,
+  type ExcelSettlementCandidate,
+  isExcelFileName,
+  readExcelSettlementDraft,
+} from "../lib/excel-settlement.js";
+import {
+  buildErpDataFromParsedRows,
+  ErpImportError,
+  parseErpWorkbook,
+  type ParsedErpImportRow,
+} from "../lib/erp-import.js";
+import {
+  buildErpLookupKeys,
+  buildReconciliationResult,
+  ErpBaseQueryError,
+  type ErpReconciliationData,
+  queryErpReconciliationData,
+} from "../lib/erp-base-query.js";
+import {
+  applyTaskResult,
+  cancelTaskRecord,
+  createTaskRecord,
+  failTaskRecord,
+  getTaskRecord,
+  uploadTaskAttachment,
+} from "../lib/lark-store.js";
 
 export type ProgressLog = {
   id: string;
@@ -24,26 +51,67 @@ export type ProgressLog = {
 };
 
 export type CreateReconciliationInput = {
-  settlementFile: {
-    buffer: Buffer;
-    originalName: string;
-    contentType: string;
-  };
-  erpFile: {
-    buffer: Buffer;
-    originalName: string;
-    contentType: string;
-  };
+  settlementFile: { buffer: Buffer; originalName: string; contentType: string };
+  erpFile?: { buffer: Buffer; originalName: string; contentType: string };
   agentSelector: AgentSelector & { name: string };
+  settlementIdentity?: {
+    shopNo: string;
+    period: string;
+    candidate?: ExcelSettlementCandidate;
+    documentLabel?: string;
+  };
   onProgress?: (log: ProgressLog) => void;
+};
+
+export type CreateReconciliationGroupInput = {
+  batchId: string;
+  groupId: string;
+  shopNo: string;
+  period: string;
+  documents: Array<{
+    id: string;
+    file: StoredFile;
+    settlementAmount: number;
+    settlementAmountLabel: string;
+  }>;
+  erpFile?: StoredFile | null;
+  onProgress?: (log: ProgressLog) => void;
+  onSettled?: (result: { taskId: string; status: string; message: string | null }) => void | Promise<void>;
 };
 
 type ActiveReconciliation = {
   controller: AbortController;
   target?: CherryAgentSession;
+  batchId: string;
+  files: { settlement: StoredFile; erp?: StoredFile; settlementIdentity?: CreateReconciliationInput["settlementIdentity"] };
 };
 
 const activeReconciliations = new Map<string, ActiveReconciliation>();
+const maxConcurrentReconciliations = 3;
+const pendingReconciliationRuns: Array<() => Promise<void>> = [];
+let runningReconciliationCount = 0;
+
+function scheduleReconciliation(run: () => Promise<void>) {
+  pendingReconciliationRuns.push(run);
+  drainReconciliationQueue();
+}
+
+function drainReconciliationQueue() {
+  while (runningReconciliationCount < maxConcurrentReconciliations && pendingReconciliationRuns.length) {
+    const next = pendingReconciliationRuns.shift();
+    if (!next) return;
+    runningReconciliationCount += 1;
+    void next().finally(() => {
+      runningReconciliationCount -= 1;
+      drainReconciliationQueue();
+    });
+  }
+}
+
+export function getActiveTaskFile(taskId: string, kind: "SETTLEMENT" | "ERP") {
+  const active = activeReconciliations.get(taskId);
+  return kind === "SETTLEMENT" ? active?.files.settlement : active?.files.erp;
+}
 
 function emit(
   onProgress: CreateReconciliationInput["onProgress"],
@@ -62,485 +130,471 @@ function emit(
 }
 
 function saveTaskFiles(input: CreateReconciliationInput) {
-  const settlementStored = saveUploadedFile(input.settlementFile.buffer, input.settlementFile.originalName);
-  try {
-    const erpStored = saveUploadedFile(input.erpFile.buffer, input.erpFile.originalName);
-    return { settlementStored, erpStored };
-  } catch (error) {
-    deleteStoredFilePath(settlementStored.absolutePath);
-    throw error;
-  }
+  return {
+    settlement: saveUploadedFile(input.settlementFile.buffer, input.settlementFile.originalName, input.settlementFile.contentType),
+    erp: input.erpFile ? saveUploadedFile(input.erpFile.buffer, input.erpFile.originalName, input.erpFile.contentType) : undefined,
+    settlementIdentity: input.settlementIdentity,
+  };
 }
 
-/**
- * 创建对账任务：
- * 1. 落盘两个文件
- * 2. 事务：建 File 记录 + ReconciliationTask（PROCESSING，含版本号）
- * 3. 异步调 CherryStudio，回写结果
- */
 export async function createReconciliationTask(input: CreateReconciliationInput) {
-  let activeTaskId: string | null = null;
+  let taskId: string | null = null;
   const pendingLogs: ProgressLog[] = [];
   const onProgress = (log: ProgressLog) => {
-    if (activeTaskId) appendTaskProgress(activeTaskId, log);
+    if (taskId) appendTaskProgress(taskId, log);
+    else pendingLogs.push(log);
+    input.onProgress?.(log);
+  };
+  emit(onProgress, "info", "开始创建飞书对账任务…");
+
+  const files = saveTaskFiles(input);
+  const batchId = crypto.randomUUID();
+  try {
+    taskId = await createTaskRecord({
+      name: input.settlementIdentity?.documentLabel ?? files.settlement.originalName,
+      batchId,
+    });
+  } catch (error) {
+    deleteStoredFilePath(files.settlement.absolutePath);
+    if (files.erp) deleteStoredFilePath(files.erp.absolutePath);
+    throw error;
+  }
+
+  initializeTaskProgress(taskId, pendingLogs);
+  emit(onProgress, "success", `飞书任务已创建（记录 ID：${taskId}）`);
+  emit(onProgress, "info", `任务已进入执行队列，最多同时处理 ${maxConcurrentReconciliations} 份结算资料`);
+  scheduleReconciliation(() => runReconciliation(taskId, batchId, files, input.agentSelector, onProgress));
+  return { id: taskId, status: "PROCESSING" as const };
+}
+
+export async function createReconciliationGroupTask(input: CreateReconciliationGroupInput) {
+  const firstDocument = input.documents[0];
+  if (!firstDocument) throw new Error("批量组没有可执行单据");
+  let taskId: string | null = null;
+  const pendingLogs: ProgressLog[] = [];
+  const onProgress = (log: ProgressLog) => {
+    if (taskId) appendTaskProgress(taskId, log);
     else pendingLogs.push(log);
     input.onProgress?.(log);
   };
 
-  emit(onProgress, "info", "开始创建对账任务…");
-
-  // 1. 落盘文件
-  const { settlementStored, erpStored } = saveTaskFiles(input);
-  emit(onProgress, "success", "文件已保存到服务器磁盘");
-
-  // 2. 事务创建任务 + 文件记录
-  let task;
-  try {
-    task = await prisma.$transaction(async (tx) => {
-      const settlementFile = await tx.file.create({
-        data: {
-          id: settlementStored.id,
-          kind: FileKind.SETTLEMENT,
-          originalName: normalizeFileName(input.settlementFile.originalName),
-          contentType: input.settlementFile.contentType || "application/octet-stream",
-          sizeBytes: BigInt(input.settlementFile.buffer.length),
-          storedPath: settlementStored.absolutePath,
-        },
-      });
-      const erpFile = await tx.file.create({
-        data: {
-          id: erpStored.id,
-          kind: FileKind.ERP,
-          originalName: normalizeFileName(input.erpFile.originalName),
-          contentType: input.erpFile.contentType || "application/octet-stream",
-          sizeBytes: BigInt(input.erpFile.buffer.length),
-          storedPath: erpStored.absolutePath,
-        },
-      });
-
-      const created = await tx.reconciliationTask.create({
-        data: {
-          status: TaskStatus.PROCESSING,
-          version: 1,
-          settlementFileId: settlementFile.id,
-          erpFileId: erpFile.id,
-          agentName: input.agentSelector.name?.trim() || null,
-          agentWorkspace: input.agentSelector.workspace?.trim() || null,
-          createdByName: "CherryStudio Agent",
-        },
-        include: { settlementFile: true, erpFile: true },
-      });
-
-      return created;
-    });
-  } catch (error) {
-    deleteStoredFilePath(settlementStored.absolutePath);
-    deleteStoredFilePath(erpStored.absolutePath);
-    throw error;
-  }
-
-  activeTaskId = task.id;
-  initializeTaskProgress(task.id, pendingLogs);
-
-  emit(onProgress, "success", `任务已创建（ID：${task.id}）`);
-
-  // 3. 异步对账（不阻塞响应）
-  void runReconciliation(
-    task.id,
-    settlementStored.absolutePath,
-    erpStored.absolutePath,
-    input.agentSelector,
-    onProgress,
-  );
-
-  return task;
+  emit(onProgress, "info", `开始创建批量组任务 ${input.groupId}…`);
+  taskId = await createTaskRecord({
+    name: `${input.shopNo} ${input.period} 批量组`,
+    batchId: input.batchId,
+  });
+  initializeTaskProgress(taskId, pendingLogs);
+  emit(onProgress, "success", `飞书组任务已创建（记录 ID：${taskId}）`);
+  emit(onProgress, "info", `组任务已进入执行队列，最多同时处理 ${maxConcurrentReconciliations} 个任务`);
+  scheduleReconciliation(() => runDeterministicGroupReconciliation(taskId, input, onProgress));
+  return { id: taskId, status: "PROCESSING" as const };
 }
 
-/**
- * 后台执行对账：调 CherryStudio、解析结果、回写数据库。
- * 同账期新任务到终态时，作废旧版本。
- */
 async function runReconciliation(
   taskId: string,
-  settlementFilePath: string,
-  erpFilePath: string,
+  batchId: string,
+  files: ActiveReconciliation["files"],
   agentSelector: AgentSelector,
   onProgress?: CreateReconciliationInput["onProgress"],
 ) {
-  const active: ActiveReconciliation = { controller: new AbortController() };
+  const active: ActiveReconciliation = { controller: new AbortController(), batchId, files };
   activeReconciliations.set(taskId, active);
   let taskWorkDir = "";
 
   try {
     taskWorkDir = prepareTaskWorkDir(taskId);
-    const started = await prisma.reconciliationTask.updateMany({
-      where: { id: taskId, status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-      data: {
-        status: TaskStatus.PROCESSING,
-        failureCode: null,
-        failureMessage: null,
-        completedAt: null,
-        attemptCount: { increment: 1 },
-      },
-    });
-    if (started.count === 0) return;
-    emit(onProgress, "info", "正在连接 CherryStudio Agent…");
-    const target = await resolveAgentSession(
-      agentSelector,
-      (level, message, options) => emit(onProgress, level, message, options),
-      active.controller.signal,
-    );
-    active.target = target;
-    await prisma.reconciliationTask.update({
-      where: { id: taskId },
-      data: {
-        agentName: target.agentName,
-        agentId: target.agentId,
-        agentSessionId: target.sessionId,
-      },
-    });
+    emit(onProgress, "info", "正在把结算原始文件保存到飞书附件字段…");
+    await uploadTaskAttachment(taskId, "结算文件", files.settlement.absolutePath);
+    emit(onProgress, "success", "结算原始文件已保存到飞书");
+    if (files.erp) {
+      emit(onProgress, "info", "正在把本次 ERP 文件保存到飞书附件字段…");
+      await uploadTaskAttachment(taskId, "ERP文件", files.erp.absolutePath);
+      emit(onProgress, "success", "本次 ERP 文件已保存到飞书");
+    }
 
-    // 构造文件 URL：通过后端自己的下载接口暴露，CherryStudio 需要能访问到
-    const host = "http://127.0.0.1:" + config.port;
-    const settlementUrl = `${host}/api/tasks/${taskId}/files/SETTLEMENT`;
-    const erpUrl = `${host}/api/tasks/${taskId}/files/ERP`;
+    const current = await getTaskRecord(taskId);
+    if (!current || current.status !== "PROCESSING" || current.batchId !== batchId) return;
 
-    const prompt = buildReconciliationPrompt({
-      settlementFileUrl: settlementUrl,
-      erpFileUrl: erpUrl,
-      settlementFilePath,
-      erpFilePath,
-      submittedAt: new Date().toISOString(),
-      taskId,
-      taskWorkDir,
-    });
+    const lookupKeys = files.settlementIdentity?.shopNo ? [files.settlementIdentity.shopNo] : buildErpLookupKeys(files.settlement.originalName);
+    if (!lookupKeys.length) {
+      throw new ErpBaseQueryError("结算单文件名未识别到店铺号，无法按文件名与 ERP 明细表硬匹配", "ERP_LOOKUP_KEY_REQUIRED");
+    }
+    if (lookupKeys.length > 1) {
+      throw new ErpBaseQueryError(`结算单文件名包含多个店铺号（${lookupKeys.join("、")}），请拆成单店铺结算单后再上传`, "ERP_LOOKUP_KEY_AMBIGUOUS");
+    }
+    const fileShopNo = lookupKeys[0];
+    emit(onProgress, "success", `已从文件名识别店铺号 ${fileShopNo}`);
 
-    emit(onProgress, "info", "提示词已生成，正在提交至 Agent…");
-    const result = await sendReconciliationPrompt(
-      target,
-      prompt,
-      (level, message, options) => emit(onProgress, level, message, options),
-      active.controller.signal,
-    );
+    emit(onProgress, "info", "正在从飞书知识规则表读取本次规则…");
+    const knowledge = await loadKnowledgeInstructions(fileShopNo);
+    emit(onProgress, "success", `已加载 ${knowledge.ruleVersions.length} 条飞书知识规则`);
 
-    // 回写数据库
-    await applyReconciliationResult(taskId, result, onProgress);
+    const identity = files.settlementIdentity;
+    const identityCandidate = identity?.candidate;
+    const excelDraft = identityCandidate ? null : await readExcelSettlementDraft(files.settlement.absolutePath, files.settlement.originalName);
+    let result: SettlementExtractionResult;
+    let erpData: ErpReconciliationData;
+    if (identity && identityCandidate) {
+      result = buildExcelSettlementExtraction({
+        name: fileShopNo,
+        period: identity.period,
+        candidates: [identityCandidate],
+      }, identityCandidate);
+      emit(onProgress, "success", `已采用预检拆单结果「${identityCandidate.label}」=${identityCandidate.amount.toFixed(2)} 元`);
+      erpData = await resolveErpData(files, lookupKeys, identity.period, onProgress);
+      emit(onProgress, "success", `已按店铺号 ${erpData.lookupKey} 读取 ${erpData.rows.length} 行 ERP 明细，扣点前 ${erpData.salesTotal.toFixed(2)} 元，扣点后 ${erpData.netSalesTotal.toFixed(2)} 元`);
+    } else if (excelDraft && chooseExcelSettlementCandidate(excelDraft.candidates)) {
+      const excelCandidate = chooseExcelSettlementCandidate(excelDraft.candidates);
+      if (!excelCandidate) throw new Error("Excel 没有可用的结算金额候选");
+      emit(onProgress, "success", `已从 Excel 本地抽取 ${fileShopNo} ${excelDraft.period}，发现 ${excelDraft.candidates.length} 个金额候选`);
+      result = buildExcelSettlementExtraction({ ...excelDraft, name: fileShopNo }, excelCandidate);
+      emit(onProgress, "success", `已采用 Excel 字段「${excelCandidate.label}」=${excelCandidate.amount.toFixed(2)} 元`);
+      erpData = await resolveErpData(files, lookupKeys, excelDraft.period, onProgress);
+      emit(onProgress, "success", `已按店铺号 ${erpData.lookupKey} 读取 ${erpData.rows.length} 行 ERP 明细，扣点前 ${erpData.salesTotal.toFixed(2)} 元，扣点后 ${erpData.netSalesTotal.toFixed(2)} 元`);
+    } else {
+      if (excelDraft) {
+        emit(onProgress, "info", "Excel 本地抽取到的净营业额不唯一，改用 CherryStudio Agent 识别…");
+      } else if (isExcelFileName(files.settlement.originalName)) {
+        emit(onProgress, "info", "Excel 本地抽取失败，改用 CherryStudio Agent 识别…");
+      }
+      result = await extractSettlementWithAgent({
+        active,
+        agentSelector,
+        knowledgeInstructions: knowledge.instructions,
+        onProgress,
+        settlementFileUrl: `http://127.0.0.1:${config.port}/api/tasks/${taskId}/files/SETTLEMENT`,
+        settlementFilePath: files.settlement.absolutePath,
+        settlementFileName: files.settlement.originalName,
+        submittedAt: new Date().toISOString(),
+        taskId,
+        taskWorkDir,
+        shopNo: fileShopNo,
+      });
+      result = { ...result, name: fileShopNo };
+      emit(onProgress, "info", `Agent 已抽取 ${result.period}，正在按文件名店铺号 ${fileShopNo} 读取 ERP 明细…`);
+      erpData = await resolveErpData(files, lookupKeys, result.period, onProgress);
+      emit(onProgress, "success", `已按店铺号 ${erpData.lookupKey} 读取 ${erpData.rows.length} 行 ERP 明细，扣点前 ${erpData.salesTotal.toFixed(2)} 元，扣点后 ${erpData.netSalesTotal.toFixed(2)} 元`);
+    }
+
+    const finalResult = buildReconciliationResult(result, erpData);
+    const applied = await applyTaskResult(taskId, batchId, finalResult, knowledge.ruleVersions);
+    if (applied) emit(onProgress, "success", `对账完成：${finalResult.name}，权威差额 ${finalResult.difference.toFixed(2)} 元`);
   } catch (error) {
-    if (active.controller.signal.aborted || await taskWasCancelled(taskId)) return;
+    if (active.controller.signal.aborted || (await getTaskRecord(taskId))?.status === "CANCELLED") return;
     const message = error instanceof Error ? error.message : "对账处理失败";
-    const failureCode = error instanceof CherryStudioError ? error.code : "RECONCILIATION_FAILED";
+    const code = error instanceof CherryStudioError || error instanceof LarkKnowledgeError || error instanceof ErpBaseQueryError || error instanceof ErpImportError ? error.code : "RECONCILIATION_FAILED";
     emit(onProgress, "error", message);
     try {
-      await prisma.reconciliationTask.updateMany({
-        where: { id: taskId, status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-        data: {
-          status: TaskStatus.FAILED,
-          failureCode,
-          failureMessage: message,
-          completedAt: new Date(),
-        },
-      });
+      await failTaskRecord(taskId, batchId, `${code}: ${message}`);
     } catch {
-      // 忽略回写失败
+      // 飞书不可用时无法回写失败状态，保留原始错误日志。
     }
   } finally {
     try {
       cleanupTaskWorkDir(taskId);
+      deleteStoredFilePath(files.settlement.absolutePath);
+      if (files.erp) deleteStoredFilePath(files.erp.absolutePath);
     } catch (error) {
-      console.error(`[cleanup] 清理任务临时目录 ${taskId} 失败`, error);
+      console.error(`[cleanup] 清理任务临时文件 ${taskId} 失败`, error);
     }
     if (activeReconciliations.get(taskId) === active) activeReconciliations.delete(taskId);
   }
 }
 
-export async function cancelReconciliationTask(taskId: string) {
-  const task = await prisma.reconciliationTask.findUnique({
-    where: { id: taskId },
-    select: { id: true, status: true, agentId: true, agentName: true, agentSessionId: true },
-  });
-  if (!task) return { outcome: "not_found" as const };
-  if (task.status !== TaskStatus.PROCESSING && task.status !== TaskStatus.QUEUED) {
-    return { outcome: "already_finished" as const, status: task.status };
-  }
-
-  const cancelled = await prisma.reconciliationTask.updateMany({
-    where: { id: taskId, status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-    data: {
-      status: TaskStatus.CANCELLED,
-      failureCode: "TASK_CANCELLED",
-      failureMessage: "对账任务已由用户停止",
-      completedAt: new Date(),
-    },
-  });
-  if (cancelled.count === 0) {
-    const current = await prisma.reconciliationTask.findUnique({ where: { id: taskId }, select: { status: true } });
-    return { outcome: "already_finished" as const, status: current?.status };
-  }
-
-  const active = activeReconciliations.get(taskId);
-  active?.controller.abort(new Error("对账任务已由用户停止"));
-  const target = active?.target ?? (
-    task.agentId && task.agentSessionId
-      ? { agentId: task.agentId, agentName: task.agentName ?? "", sessionId: task.agentSessionId }
-      : undefined
-  );
-
-  appendTaskProgress(taskId, {
-    id: crypto.randomUUID(),
-    timestamp: new Date().toISOString(),
-    level: "success",
-    message: "对账任务已停止",
-  });
-
-  let sessionStopped = false;
-  if (target) {
-    try {
-      await deleteAgentSession(target);
-      sessionStopped = true;
-    } catch (error) {
-      console.error(`[reconciliation] 停止 CherryStudio Session ${target.sessionId} 失败`, error);
-    }
-  }
-
-  return { outcome: "cancelled" as const, status: TaskStatus.CANCELLED, sessionStopped };
-}
-
-async function taskWasCancelled(taskId: string) {
-  const task = await prisma.reconciliationTask.findUnique({ where: { id: taskId }, select: { status: true } });
-  return task?.status === TaskStatus.CANCELLED;
-}
-
-export async function resumeIncompleteTasks() {
-  const tasks = await prisma.reconciliationTask.findMany({
-    where: { status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-    include: { settlementFile: true, erpFile: true },
-  });
-
-  for (const task of tasks) {
-    initializeTaskProgress(task.id, []);
-    const onProgress = (log: ProgressLog) => appendTaskProgress(task.id, log);
-    emit(onProgress, "info", "服务恢复后继续执行未完成任务");
-
-    if (task.agentId && task.agentSessionId) {
-      try {
-        await deleteAgentSession({
-          agentId: task.agentId,
-          agentName: task.agentName ?? "",
-          sessionId: task.agentSessionId,
-        });
-        await prisma.reconciliationTask.updateMany({
-          where: { id: task.id, status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-          data: { agentSessionId: null },
-        });
-        emit(onProgress, "success", "已清理上次中断的 Agent Session");
-      } catch (error) {
-        console.error(`[startup] 清理中断 Session ${task.agentSessionId} 失败`, error);
-        emit(onProgress, "info", "上次 Agent Session 无法清理，将创建新的 Session 继续处理");
-      }
-    }
-
-    void runReconciliation(
-      task.id,
-      task.settlementFile.storedPath,
-      task.erpFile.storedPath,
-      { name: task.agentName ?? undefined, workspace: task.agentWorkspace ?? undefined },
-      onProgress,
-    );
-  }
-
-  return tasks.length;
-}
-
-/**
- * 应用 agent 对账结果到数据库：
- * 更新任务状态/金额/明细，处理账期与版本号。
- */
-async function applyReconciliationResult(
+async function runDeterministicGroupReconciliation(
   taskId: string,
-  result: CherryParseResult,
+  input: CreateReconciliationGroupInput,
   onProgress?: CreateReconciliationInput["onProgress"],
 ) {
-  const differenceAmount = new Prisma.Decimal(result.difference.toFixed(2));
-  const status = result.matched ? TaskStatus.SUCCEEDED : TaskStatus.NEEDS_REVIEW;
-  const period = result.period ?? extractPeriodFromPayload(result);
+  const firstDocument = input.documents[0];
+  const active: ActiveReconciliation = {
+    controller: new AbortController(),
+    batchId: input.batchId,
+    files: { settlement: firstDocument.file, erp: input.erpFile ?? undefined },
+  };
+  activeReconciliations.set(taskId, active);
+  let taskWorkDir = "";
+  let settled = false;
 
-  const applied = await prisma.$transaction(async (tx) => {
-    if (period) {
-      // Prisma cannot deserialize PostgreSQL's void return type, so expose only an integer column.
-      await tx.$queryRaw<Array<{ acquired: number }>>`
-        SELECT 1 AS acquired
-        FROM pg_advisory_xact_lock(hashtext(${period}))
-      `;
+  const settle = async (status: string, message: string | null) => {
+    if (settled) return;
+    settled = true;
+    try {
+      await input.onSettled?.({ taskId, status, message });
+    } catch (error) {
+      console.error(`[batch] 同步批量组 ${input.groupId} 状态失败`, error);
+    }
+  };
+
+  try {
+    taskWorkDir = prepareTaskWorkDir(taskId);
+    emit(onProgress, "info", `正在保存批量组 ${input.groupId} 的首份结算原始文件到飞书…`);
+    await uploadTaskAttachment(taskId, "结算文件", firstDocument.file.absolutePath);
+    emit(onProgress, "success", "结算原始文件已保存到飞书；完整源文件保留在批量明细表");
+    if (input.erpFile) {
+      emit(onProgress, "info", "正在把本批次 ERP 文件保存到飞书附件字段…");
+      await uploadTaskAttachment(taskId, "ERP文件", input.erpFile.absolutePath);
+      emit(onProgress, "success", "本批次 ERP 文件已保存到飞书");
     }
 
-    // 1. 更新任务状态
-    const task = await tx.reconciliationTask.updateMany({
-      where: { id: taskId, status: { in: [TaskStatus.PROCESSING, TaskStatus.QUEUED] } },
-      data: {
-        name: result.name,
-        status,
-        differenceAmount,
-        completedAt: new Date(),
-        rawAgentPayload: result.rawAgentPayload as unknown as Prisma.InputJsonValue,
+    const current = await getTaskRecord(taskId);
+    if (!current || current.status !== "PROCESSING" || current.batchId !== input.batchId) return;
+
+    emit(onProgress, "info", "正在从飞书知识规则表读取本次规则…");
+    const knowledge = await loadKnowledgeInstructions(input.shopNo);
+    emit(onProgress, "success", `已加载 ${knowledge.ruleVersions.length} 条飞书知识规则`);
+
+    const settlementAmount = input.documents.reduce((sum, document) => sum + document.settlementAmount, 0);
+    const settlementLabel = input.documents.length === 1
+      ? input.documents[0].settlementAmountLabel
+      : `批量组确认金额合计（${input.documents.length} 份单据）`;
+    emit(onProgress, "success", `已采用批量明细确认金额 ${settlementAmount.toFixed(2)} 元，不让 Agent 重新判断金额`);
+
+    const erpData = await resolveErpData(
+      { settlement: firstDocument.file, erp: input.erpFile ?? undefined, settlementIdentity: { shopNo: input.shopNo, period: input.period } },
+      [input.shopNo],
+      input.period,
+      onProgress,
+    );
+    emit(onProgress, "success", `已按店铺号 ${erpData.lookupKey} 读取 ${erpData.rows.length} 行 ERP 明细，扣点前 ${erpData.salesTotal.toFixed(2)} 元，扣点后 ${erpData.netSalesTotal.toFixed(2)} 元`);
+
+    const finalResult = buildReconciliationResult({
+      name: input.shopNo,
+      period: input.period,
+      settlementAmount,
+      settlementAmountLabel: settlementLabel,
+      issues: [],
+      rawAgentPayload: {
+        settlementAmount,
+        settlementAmountLabel: settlementLabel,
+        issues: "",
+        period: input.period,
+        name: input.shopNo,
       },
-    });
-    if (task.count === 0) return false;
+    }, erpData);
+    finalResult.rawAgentPayload = {
+      ...finalResult.rawAgentPayload,
+      extractionMode: "deterministic_batch_group",
+      batchId: input.batchId,
+      groupId: input.groupId,
+      documents: input.documents.map((document) => ({
+        id: document.id,
+        fileName: document.file.originalName,
+        settlementAmount: document.settlementAmount,
+        settlementAmountLabel: document.settlementAmountLabel,
+      })),
+    };
 
-    // A resumed attempt replaces any partial review data from an earlier attempt.
-    await tx.reconciliationReviewItem.deleteMany({ where: { taskId } });
-
-    // 2. 创建明细
-    if (result.issues.length > 0) {
-      await tx.reconciliationReviewItem.createMany({
-        data: result.issues.map((issue, index) => ({
-          taskId,
-          label: issue.rowLabel ?? issue.fieldName ?? `第 ${index + 1} 条`,
-          differenceAmount: toFiniteDecimal(issue.differenceAmount),
-          status: ReviewItemStatus.PENDING,
-          payload: issue as unknown as Prisma.InputJsonValue,
-        })),
-      });
+    const applied = await applyTaskResult(taskId, input.batchId, finalResult, knowledge.ruleVersions);
+    const completed = await getTaskRecord(taskId);
+    if (applied) emit(onProgress, "success", `批量组对账完成：${finalResult.name}，权威差额 ${finalResult.difference.toFixed(2)} 元`);
+    await settle(completed?.status ?? "FAILED", completed?.failureReason ?? null);
+  } catch (error) {
+    if (active.controller.signal.aborted || (await getTaskRecord(taskId))?.status === "CANCELLED") {
+      await settle("CANCELLED", "对账任务已由用户停止");
+      return;
     }
-
-    // 3. 版本号 + 账期：每次对账都是独立业务记录，不自动改写历史任务状态。
-    if (period) {
-      // 版本号只用于满足同账期记录的唯一约束，不代表新任务替代旧任务。
-      const latest = await tx.reconciliationTask.findFirst({
-        where: { period, id: { not: taskId } },
-        orderBy: { version: "desc" },
-        select: { version: true },
-      });
-      const nextVersion = latest ? latest.version + 1 : 1;
-      await tx.reconciliationTask.update({
-        where: { id: taskId },
-        data: { period, version: nextVersion },
-      });
+    const message = error instanceof Error ? error.message : "批量组对账处理失败";
+    const code = error instanceof LarkKnowledgeError || error instanceof ErpBaseQueryError || error instanceof ErpImportError ? error.code : "BATCH_GROUP_RECONCILIATION_FAILED";
+    emit(onProgress, "error", message);
+    try {
+      await failTaskRecord(taskId, input.batchId, `${code}: ${message}`);
+    } catch {
+      // 飞书不可用时无法回写失败状态，保留原始错误日志。
     }
-
-    return true;
-  });
-
-  if (!applied) return;
-
-  emit(
-    onProgress,
-    "success",
-    `对账完成：${result.name}，差额 ${differenceAmount.toString()} 元${status === TaskStatus.SUCCEEDED ? "（金额一致）" : "（存在差异）"}`,
-  );
-}
-
-function toFiniteDecimal(value: string | number | null | undefined) {
-  if (value === null || value === undefined || value === "") return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? new Prisma.Decimal(number.toFixed(2)) : null;
-}
-
-/**
- * 从 agent 返回里提取账期（YYYY-MM）。
- * 第一版：从 rawAgentPayload 里找日期字段；找不到返回 null（不参与版本号）。
- */
-function extractPeriodFromPayload(payload: unknown): string | null {
-  if (!payload || typeof payload !== "object") return null;
-  const record = payload as Record<string, unknown>;
-
-  // 常见日期字段
-  const dateCandidates = [
-    record.period,
-    record.month,
-    record.periodLabel,
-    record.billDate,
-    record.settlementDate,
-    record.date,
-  ];
-
-  for (const candidate of dateCandidates) {
-    if (typeof candidate === "string") {
-      const m = candidate.match(/^\d{4}-(\d{1,2})/);
-      const month = m ? Number(m[1]) : 0;
-      if (month >= 1 && month <= 12) {
-        return `${candidate.slice(0, 4)}-${String(month).padStart(2, "0")}`;
-      }
-      // 也支持 yyyy年m月
-      const m2 = candidate.match(/(\d{4})年-?(\d{1,2})月/);
-      const chineseMonth = m2 ? Number(m2[2]) : 0;
-      if (chineseMonth >= 1 && chineseMonth <= 12) {
-        return `${m2![1]}-${String(chineseMonth).padStart(2, "0")}`;
-      }
+    await settle("FAILED", `${code}: ${message}`);
+  } finally {
+    try {
+      if (taskWorkDir) cleanupTaskWorkDir(taskId);
+    } catch (error) {
+      console.error(`[cleanup] 清理批量组临时目录 ${taskId} 失败`, error);
     }
+    if (activeReconciliations.get(taskId) === active) activeReconciliations.delete(taskId);
   }
-
-  // 从 issues 里找
-  if (Array.isArray(record.issues)) {
-    for (const issue of record.issues) {
-      if (issue && typeof issue === "object") {
-        const extracted = extractPeriodFromPayload(issue);
-        if (extracted) return extracted;
-      }
-    }
-  }
-
-  return null;
 }
 
-export function buildReconciliationPrompt(params: {
+async function extractSettlementWithAgent(params: {
+  active: ActiveReconciliation;
+  agentSelector: AgentSelector;
+  knowledgeInstructions: string;
+  onProgress?: CreateReconciliationInput["onProgress"];
   settlementFileUrl: string;
-  erpFileUrl: string;
   settlementFilePath: string;
-  erpFilePath: string;
+  settlementFileName: string;
+  shopNo: string;
   submittedAt: string;
   taskId: string;
   taskWorkDir: string;
 }) {
-  const erpUrl = params.erpFileUrl;
+  const prompt = buildReconciliationPrompt(params);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    emit(params.onProgress, "info", attempt === 1 ? "正在连接 CherryStudio Agent…" : "正在重试 CherryStudio Agent（第 2 次）…");
+    let target: CherryAgentSession | null = null;
+
+    try {
+      target = await resolveAgentSession(
+        params.agentSelector,
+        params.knowledgeInstructions,
+        (level, message, options) => emit(params.onProgress, level, message, options),
+        params.active.controller.signal,
+      );
+      params.active.target = target;
+      emit(params.onProgress, "info", "提示词已生成，正在提交至 Agent…");
+      return await sendReconciliationPrompt(
+        target,
+        prompt,
+        (level, message, options) => emit(params.onProgress, level, message, options),
+        params.active.controller.signal,
+      );
+    } catch (error) {
+      lastError = error;
+      if (params.active.controller.signal.aborted || attempt >= 2) throw error;
+      emit(params.onProgress, "error", "Agent 本次识别失败，准备自动重试一次", {
+        details: error instanceof Error ? error.message : String(error),
+        expanded: true,
+      });
+      if (target) {
+        try {
+          await deleteAgentSession(target);
+        } catch (deleteError) {
+          console.error(`[reconciliation] 重试前清理 CherryStudio Session ${target.sessionId} 失败`, deleteError);
+        }
+      }
+      params.active.target = undefined;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("Agent 识别失败");
+}
+
+async function resolveErpData(
+  files: ActiveReconciliation["files"],
+  lookupKeys: string[],
+  period: string,
+  onProgress?: CreateReconciliationInput["onProgress"],
+) {
+  if (!files.erp) {
+    emit(onProgress, "info", "未上传本次 ERP 文件，改查飞书 ERP 明细表…");
+    return queryErpWithFallback(lookupKeys, period);
+  }
+
+  emit(onProgress, "info", "正在读取本次上传的 ERP 文件…");
+  const rows = await parseErpWorkbook(files.erp.absolutePath, files.erp.originalName);
+  emit(onProgress, "success", `已解析本次 ERP 文件 ${rows.length} 行明细，优先使用该文件计算 ERP 金额`);
+  return queryUploadedErpWithFallback(rows, lookupKeys, period);
+}
+
+function queryUploadedErpWithFallback(rows: ParsedErpImportRow[], lookupKeys: string[], period: string) {
+  if (!lookupKeys.length) throw new ErpBaseQueryError("结算单未识别到店铺号，无法查询上传 ERP 文件", "ERP_LOOKUP_KEY_REQUIRED");
+  const misses: string[] = [];
+  for (const key of lookupKeys) {
+    try {
+      return buildErpDataFromParsedRows(rows, key, period);
+    } catch (error) {
+      if (error instanceof ErpBaseQueryError && error.code === "ERP_ROWS_NOT_FOUND") {
+        misses.push(key);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new ErpBaseQueryError(
+    `上传 ERP 文件未找到 ${misses.map((key) => `「${key}」`).join("、")} 在 ${period} 的店铺号记录`,
+    "ERP_ROWS_NOT_FOUND",
+  );
+}
+
+async function queryErpWithFallback(lookupKeys: string[], period: string): Promise<ErpReconciliationData> {
+  if (!lookupKeys.length) throw new ErpBaseQueryError("结算单未识别到店铺号，无法查询飞书 ERP 明细表", "ERP_LOOKUP_KEY_REQUIRED");
+  const misses: string[] = [];
+  for (const key of lookupKeys) {
+    try {
+      return await queryErpReconciliationData(key, period);
+    } catch (error) {
+      if (error instanceof ErpBaseQueryError && error.code === "ERP_ROWS_NOT_FOUND") {
+        misses.push(key);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new ErpBaseQueryError(
+    `飞书 ERP 明细表未找到 ${misses.map((key) => `「${key}」`).join("、")} 在 ${period} 的店铺号记录`,
+    "ERP_ROWS_NOT_FOUND",
+  );
+}
+
+export async function cancelReconciliationTask(taskId: string) {
+  const task = await getTaskRecord(taskId);
+  if (!task) return { outcome: "not_found" as const };
+  if (!["PROCESSING", "QUEUED"].includes(task.status)) return { outcome: "already_finished" as const, status: task.status };
+  await cancelTaskRecord(taskId, "对账任务已由用户停止");
+
+  const active = activeReconciliations.get(taskId);
+  active?.controller.abort(new Error("对账任务已由用户停止"));
+  appendTaskProgress(taskId, {
+    id: crypto.randomUUID(), timestamp: new Date().toISOString(), level: "success", message: "对账任务已停止",
+  });
+
+  let sessionStopped = false;
+  if (active?.target) {
+    try {
+      await deleteAgentSession(active.target);
+      sessionStopped = true;
+    } catch (error) {
+      console.error(`[reconciliation] 停止 CherryStudio Session ${active.target.sessionId} 失败`, error);
+    }
+  }
+  return { outcome: "cancelled" as const, status: "CANCELLED" as const, sessionStopped };
+}
+
+export function buildReconciliationPrompt(params: {
+  settlementFileUrl: string;
+  settlementFilePath: string;
+  settlementFileName: string;
+  shopNo: string;
+  submittedAt: string;
+  taskId: string;
+  taskWorkDir: string;
+}) {
   const settlementUrl = params.settlementFileUrl;
 
   return `我有一个对账任务：
 
-${erpUrl}
-这是 ERP 导出单据
-
 ${settlementUrl}
 这是结算单
+
+结算单文件名：${params.settlementFileName}
+后端已从文件名确定本次店铺号：${params.shopNo}
+name 字段请固定输出为该店铺号，不要改写为商场名称、供应商名称或其他别名。
 
 本次任务唯一允许使用的临时工作目录：
 ${params.taskWorkDir}
 
 如需下载文件、拆分 PDF、渲染图片、执行 OCR 或生成 Markdown/JSON，请只写入上述目录。不要在项目根目录、源码目录或输入文件旁创建文件；不要复制原始文件，优先直接读取以下本地路径：
-- ERP：${params.erpFilePath}
 - 结算单：${params.settlementFilePath}
 
 在过程中，面对图片、PDF 等文件，你可以使用 mineru 这个项目 Subagent 获取 Markdown 格式的内容。
+在 Windows 环境执行 Python/MinerU 脚本时，优先使用 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 python ...，不要先调用 WindowsApps 里的 python3 占位命令。
 
-请帮我看看是否能够对上账。
+请只从结算单中抽取账期月份和可对账金额。不要读取、计算、猜测或输出 ERP/DRP 金额；ERP 金额会由后端按文件名店铺号查询飞书 Base 明细表并确定性计算。
 
-当你完成对账后，最后只输出一个合法的 JSON 对象，不要使用 Markdown 代码块，也不要在 JSON 前后输出其他内容。格式例子如下：
+完成后最后只输出一个合法的 JSON 对象，不要使用 Markdown 代码块，也不要在 JSON 前后输出其他内容。格式例子如下：
 
 {
-  "matched": true,
-  "difference": 0.00,
+  "settlementAmount": 100.00,
+  "settlementAmountLabel": "结算净营业额",
   "issues": "",
   "period": "XXXX-XX",
-  "name": "商城名称A"
+  "name": "${params.shopNo}"
 }
 
-或者：
-
-{
-  "matched": false,
-  "difference": 1500.00,
-  "issues": "DRP 中有 16% 和 17% 两档扣点，而结算单全部按 17% 计算。可能存在退款记录未同步。",
-  "period": "XXXX-XX",
-  "name": "商城名称A"
-}
-
-其中：
-- matched：true 表示两方金额一致；false 表示存在差异
-- difference：ERP 金额 - 结算单金额，单位为元
-  - difference正数：ERP 多计，结算单少计
-  - difference负数：ERP 少计，结算单多计
-  - difference为0：金额一致
-- issues: 字符串，列出造成差异的疑似原因；如果金额一致或未发现疑似原因，输出""
+其中字段类型必须依次为：
+- settlementAmount：有限数字，结算单中用于对账的金额
+- settlementAmountLabel：非空字符串，结算单中该金额对应的字段名或口径
+- issues：字符串；没有内容时输出空字符串
 - period: 字符串，对账月份，格式必须为 "YYYY-MM"
-- name: 字符串，drp表单中的商城名称`
+- name: 非空字符串，必须等于后端已从文件名确定的店铺号 ${params.shopNo}
 
+字段业务含义、金额口径和适用范围只以本次 Session 中加载的飞书知识规则快照为准；金额或字段缺失时不要编造，后端会拒绝不符合契约的结果。`;
 }
